@@ -1,0 +1,1 @@
+{"apiType":"stageMode","buildOption":{"arkOptions":{},"externalNativeOptions":{"abiFilters":["arm64-v8a"],"arguments":"","path":"./src/main/cpp/CMakeLists.txt"}},"buildOptionSet":[{"arkOptions":{"obfuscation":{"ruleOptions":{"enable":false}}},"name":"release"}],"targets":[{"name":"default"}]}

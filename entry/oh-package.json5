@@ -1,0 +1,1 @@
+{"author":"LittleTech","dependencies":{"librecon.so":"file:./src/main/cpp/types/librecon"},"description":"空间重建入口模块","license":"","main":"","name":"entry","version":"1.0.0"}

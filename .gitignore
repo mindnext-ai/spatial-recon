@@ -1,0 +1,10 @@
+/node_modules
+oh_modules/
+/.hvigor
+/.idea
+**/build
+**/.cxx
+*.hap
+*.hsp
+*.har
+.DS_Store

@@ -1,0 +1,1 @@
+{"string":[{"name":"module_desc","value":"空间重建主模块"},{"name":"EntryAbility_desc","value":"空间重建入口"},{"name":"EntryAbility_label","value":"空间重建"},{"name":"camera_reason","value":"用于环绕拍摄物体并生成 3D 模型"},{"name":"gesture_reason","value":"用于感知持握手，自动把拍摄按钮调到顺手的一侧"}]}
