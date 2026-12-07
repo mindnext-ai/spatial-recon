@@ -12,6 +12,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <unistd.h>
@@ -49,6 +50,7 @@ HMS_SpatialRecon_ModelWriteInfo g_writeInfo;
 std::thread g_arThread;
 std::atomic<bool> g_threadRun {false};
 std::atomic<bool> g_capturing {false};
+std::atomic<bool> g_resetStats {false};
 std::atomic<int> g_framesPushed {0};
 std::atomic<int> g_tracking {0}; // 0 未知 / 1 跟踪中 / 2 受限或丢失
 bool g_buckets[36] = {false};
@@ -56,18 +58,23 @@ double g_centroid[3] = {0, 0, 0};
 long g_centroidCount = 0;
 
 // 预览表面（XComponent）
+std::mutex g_surfaceMutex;
 OHNativeWindow *g_window = nullptr;
 uint64_t g_surfW = 0;
 uint64_t g_surfH = 0;
+uint64_t g_surfaceGen = 0;
 std::atomic<bool> g_surfaceReady {false};
+std::atomic<bool> g_geomDirty {false};
 
 // EGL / GL（仅 AR 线程访问）
 EGLDisplay g_eglDisplay = EGL_NO_DISPLAY;
+EGLConfig g_eglConfig = nullptr;
 EGLContext g_eglContext = EGL_NO_CONTEXT;
 EGLSurface g_eglSurface = EGL_NO_SURFACE;
 GLuint g_camTexture = 0;
 GLuint g_program = 0;
 bool g_textureBound = false;
+bool g_arPaused = false;
 
 // Promise 兑现（重建 / 另存各一份）
 struct PromiseSlot {
@@ -132,52 +139,73 @@ GLuint CompileShader(GLenum type, const char *src) {
     return shader;
 }
 
-bool InitGl() {
-    if (g_window == nullptr) {
+void DestroyWindowSurface() {
+    if (g_eglDisplay != EGL_NO_DISPLAY && g_eglSurface != EGL_NO_SURFACE) {
+        eglMakeCurrent(g_eglDisplay, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+        eglDestroySurface(g_eglDisplay, g_eglSurface);
+        g_eglSurface = EGL_NO_SURFACE;
+    }
+}
+
+bool EnsureGlSurface(OHNativeWindow *win) {
+    if (win == nullptr) {
         return false;
     }
-    g_eglDisplay = eglGetDisplay(EGL_DEFAULT_DISPLAY);
     if (g_eglDisplay == EGL_NO_DISPLAY) {
+        g_eglDisplay = eglGetDisplay(EGL_DEFAULT_DISPLAY);
+        if (g_eglDisplay == EGL_NO_DISPLAY) {
+            return false;
+        }
+        eglInitialize(g_eglDisplay, nullptr, nullptr);
+        const EGLint configAttribs[] = {EGL_SURFACE_TYPE, EGL_WINDOW_BIT, EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8,
+            EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8, EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT, EGL_NONE};
+        EGLint numConfigs = 0;
+        eglChooseConfig(g_eglDisplay, configAttribs, &g_eglConfig, 1, &numConfigs);
+        if (numConfigs <= 0 || g_eglConfig == nullptr) {
+            return false;
+        }
+        const EGLint ctxAttribs[] = {EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE};
+        g_eglContext = eglCreateContext(g_eglDisplay, g_eglConfig, EGL_NO_CONTEXT, ctxAttribs);
+        if (g_eglContext == EGL_NO_CONTEXT) {
+            return false;
+        }
+    }
+    DestroyWindowSurface();
+    g_eglSurface =
+        eglCreateWindowSurface(g_eglDisplay, g_eglConfig, reinterpret_cast<EGLNativeWindowType>(win), nullptr);
+    if (g_eglSurface == EGL_NO_SURFACE) {
         return false;
     }
-    eglInitialize(g_eglDisplay, nullptr, nullptr);
-    const EGLint configAttribs[] = {EGL_SURFACE_TYPE, EGL_WINDOW_BIT, EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8,
-        EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8, EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT, EGL_NONE};
-    EGLConfig config = nullptr;
-    EGLint numConfigs = 0;
-    eglChooseConfig(g_eglDisplay, configAttribs, &config, 1, &numConfigs);
-    if (numConfigs <= 0) {
+    if (!eglMakeCurrent(g_eglDisplay, g_eglSurface, g_eglSurface, g_eglContext)) {
+        DestroyWindowSurface();
         return false;
     }
-    const EGLint ctxAttribs[] = {EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE};
-    g_eglContext = eglCreateContext(g_eglDisplay, config, EGL_NO_CONTEXT, ctxAttribs);
-    g_eglSurface = eglCreateWindowSurface(g_eglDisplay, config, reinterpret_cast<EGLNativeWindowType>(g_window),
-        nullptr);
-    if (g_eglSurface == EGL_NO_SURFACE || g_eglContext == EGL_NO_CONTEXT) {
-        return false;
+    if (g_program == 0) {
+        GLuint vs = CompileShader(GL_VERTEX_SHADER, VERT_SRC);
+        GLuint fs = CompileShader(GL_FRAGMENT_SHADER, FRAG_SRC);
+        g_program = glCreateProgram();
+        glAttachShader(g_program, vs);
+        glAttachShader(g_program, fs);
+        glLinkProgram(g_program);
+        glDeleteShader(vs);
+        glDeleteShader(fs);
     }
-    eglMakeCurrent(g_eglDisplay, g_eglSurface, g_eglSurface, g_eglContext);
-
-    GLuint vs = CompileShader(GL_VERTEX_SHADER, VERT_SRC);
-    GLuint fs = CompileShader(GL_FRAGMENT_SHADER, FRAG_SRC);
-    g_program = glCreateProgram();
-    glAttachShader(g_program, vs);
-    glAttachShader(g_program, fs);
-    glLinkProgram(g_program);
-    glDeleteShader(vs);
-    glDeleteShader(fs);
-
-    glGenTextures(1, &g_camTexture);
-    glBindTexture(GL_TEXTURE_EXTERNAL_OES, g_camTexture);
-    glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    if (g_camTexture == 0) {
+        glGenTextures(1, &g_camTexture);
+        glBindTexture(GL_TEXTURE_EXTERNAL_OES, g_camTexture);
+        glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    }
     return true;
 }
 
-void DrawPreview() {
-    glViewport(0, 0, static_cast<GLsizei>(g_surfW), static_cast<GLsizei>(g_surfH));
+void DrawPreview(uint64_t surfW, uint64_t surfH) {
+    if (g_eglSurface == EGL_NO_SURFACE || surfW == 0 || surfH == 0) {
+        return;
+    }
+    glViewport(0, 0, static_cast<GLsizei>(surfW), static_cast<GLsizei>(surfH));
     glClearColor(0.016f, 0.027f, 0.059f, 1.0f); // 蓝黑底，与应用深色一致
     glClear(GL_COLOR_BUFFER_BIT);
     if (g_ar != nullptr && g_arFrame != nullptr && g_program != 0) {
@@ -203,7 +231,7 @@ void DrawPreview() {
 }
 
 // ---------------- AR 会话 ----------------
-bool CreateArSession(napi_env env) {
+bool CreateArSession(napi_env env, uint64_t surfW, uint64_t surfH) {
     if (g_ar != nullptr) {
         return true;
     }
@@ -220,12 +248,14 @@ bool CreateArSession(napi_env env) {
         HMS_AREngine_ARSession_Configure(g_ar, config);
         HMS_AREngine_ARConfig_Destroy(config);
     }
-    if (g_surfW > 0 && g_surfH > 0) {
+    if (surfW > 0 && surfH > 0) {
         HMS_AREngine_ARSession_SetDisplayGeometry(g_ar, static_cast<AREngine_ARPoseType>(0),
-            static_cast<int32_t>(g_surfW), static_cast<int32_t>(g_surfH));
+            static_cast<int32_t>(surfW), static_cast<int32_t>(surfH));
     }
+    g_geomDirty.store(false);
     HMS_AREngine_ARFrame_Create(g_ar, &g_arFrame);
     HMS_AREngine_ARSession_Resume(g_ar);
+    g_arPaused = false;
     return true;
 }
 
@@ -263,26 +293,69 @@ double CoverageRatio() {
     return filled / 36.0;
 }
 
+void ResetCoverageStats() {
+    g_centroidCount = 0;
+    g_centroid[0] = g_centroid[1] = g_centroid[2] = 0;
+    for (bool &b : g_buckets) {
+        b = false;
+    }
+}
+
 void ArThreadMain(napi_env env) {
-    bool glReady = false;
+    uint64_t boundGen = 0;
     while (g_threadRun.load()) {
-        if (!g_surfaceReady.load() || g_window == nullptr) {
+        if (!g_capturing.load() && g_ar != nullptr && !g_arPaused) {
+            HMS_AREngine_ARSession_Pause(g_ar);
+            g_arPaused = true;
+        }
+        if (!g_surfaceReady.load()) {
+            if (g_eglSurface != EGL_NO_SURFACE) {
+                DestroyWindowSurface();
+                boundGen = 0;
+            }
             usleep(30 * 1000);
             continue;
         }
-        if (!glReady) {
-            glReady = InitGl();
-            if (!glReady) {
+        OHNativeWindow *win = nullptr;
+        uint64_t surfW = 0;
+        uint64_t surfH = 0;
+        uint64_t gen = 0;
+        {
+            std::lock_guard<std::mutex> lock(g_surfaceMutex);
+            win = g_window;
+            surfW = g_surfW;
+            surfH = g_surfH;
+            gen = g_surfaceGen;
+        }
+        if (win == nullptr) {
+            usleep(30 * 1000);
+            continue;
+        }
+        if (gen != boundGen || g_eglSurface == EGL_NO_SURFACE) {
+            if (!EnsureGlSurface(win)) {
                 usleep(100 * 1000);
                 continue;
             }
+            boundGen = gen;
         }
-        if (g_capturing.load() && g_ar == nullptr) {
-            if (!CreateArSession(env)) {
-                usleep(500 * 1000); // 创建失败退避，避免日志刷屏
+        if (g_capturing.load()) {
+            if (g_resetStats.exchange(false)) {
+                ResetCoverageStats();
+            }
+            if (g_ar == nullptr) {
+                if (!CreateArSession(env, surfW, surfH)) {
+                    usleep(500 * 1000); // 创建失败退避，避免日志刷屏
+                }
+            } else if (g_arPaused) {
+                HMS_AREngine_ARSession_Resume(g_ar);
+                g_arPaused = false;
             }
         }
-        if (g_ar != nullptr && g_arFrame != nullptr) {
+        if (g_ar != nullptr && g_arFrame != nullptr && !g_arPaused) {
+            if (g_geomDirty.exchange(false) && surfW > 0 && surfH > 0) {
+                HMS_AREngine_ARSession_SetDisplayGeometry(g_ar, static_cast<AREngine_ARPoseType>(0),
+                    static_cast<int32_t>(surfW), static_cast<int32_t>(surfH));
+            }
             if (!g_textureBound && g_camTexture != 0) {
                 HMS_AREngine_ARSession_SetCameraGLTexture(g_ar, g_camTexture);
                 g_textureBound = true;
@@ -319,7 +392,7 @@ void ArThreadMain(napi_env env) {
                 }
             }
         }
-        DrawPreview();
+        DrawPreview(surfW, surfH);
     }
     if (g_eglDisplay != EGL_NO_DISPLAY) {
         eglMakeCurrent(g_eglDisplay, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
@@ -341,22 +414,25 @@ void ArThreadMain(napi_env env) {
 
 // ---------------- XComponent 回调 ----------------
 void OnSurfaceCreated(OH_NativeXComponent *component, void *window) {
+    std::lock_guard<std::mutex> lock(g_surfaceMutex);
     g_window = static_cast<OHNativeWindow *>(window);
     OH_NativeXComponent_GetXComponentSize(component, window, &g_surfW, &g_surfH);
+    g_surfaceGen++;
+    g_geomDirty.store(true);
     g_surfaceReady.store(true);
 }
 
 void OnSurfaceChanged(OH_NativeXComponent *component, void *window) {
+    std::lock_guard<std::mutex> lock(g_surfaceMutex);
     OH_NativeXComponent_GetXComponentSize(component, window, &g_surfW, &g_surfH);
-    if (g_ar != nullptr && g_surfW > 0 && g_surfH > 0) {
-        HMS_AREngine_ARSession_SetDisplayGeometry(g_ar, static_cast<AREngine_ARPoseType>(0),
-            static_cast<int32_t>(g_surfW), static_cast<int32_t>(g_surfH));
-    }
+    g_geomDirty.store(true);
 }
 
 void OnSurfaceDestroyed(OH_NativeXComponent * /*component*/, void * /*window*/) {
+    std::lock_guard<std::mutex> lock(g_surfaceMutex);
     g_surfaceReady.store(false);
     g_window = nullptr;
+    g_surfaceGen++;
 }
 
 void DispatchTouchEvent(OH_NativeXComponent * /*component*/, void * /*window*/) {}
@@ -428,15 +504,9 @@ napi_value StartCapture(napi_env env, napi_callback_info /*info*/) {
         return MakeInt(env, SPATIAL_RECON_STATUS_STAGE_NOT_INITIALIZED);
     }
     g_framesPushed.store(0);
-    g_centroidCount = 0;
-    g_centroid[0] = g_centroid[1] = g_centroid[2] = 0;
-    for (bool &b : g_buckets) {
-        b = false;
-    }
+    g_tracking.store(0);
+    g_resetStats.store(true);
     g_capturing.store(true);
-    if (g_ar != nullptr) {
-        HMS_AREngine_ARSession_Resume(g_ar); // 上次 StopCapture/DestroySession 暂停过
-    }
     if (!g_threadRun.load()) {
         g_threadRun.store(true);
         g_arThread = std::thread(ArThreadMain, env);
@@ -446,9 +516,6 @@ napi_value StartCapture(napi_env env, napi_callback_info /*info*/) {
 
 napi_value StopCapture(napi_env env, napi_callback_info /*info*/) {
     g_capturing.store(false);
-    if (g_ar != nullptr) {
-        HMS_AREngine_ARSession_Pause(g_ar);
-    }
     return MakeInt(env, SPATIAL_RECON_STATUS_SUCCESS);
 }
 
@@ -577,9 +644,6 @@ napi_value DestroySession(napi_env env, napi_callback_info /*info*/) {
     // Update 可能是阻塞调用，强行 join 有挂死风险；线程在无表面时
     // 空转等待，下次采集直接 Resume 复用 AR 会话。
     g_capturing.store(false);
-    if (g_ar != nullptr) {
-        HMS_AREngine_ARSession_Pause(g_ar);
-    }
     int32_t result = SPATIAL_RECON_STATUS_SUCCESS;
     if (g_recon != nullptr) {
         result = static_cast<int32_t>(HMS_SpatialRecon_DestroySession(g_recon));

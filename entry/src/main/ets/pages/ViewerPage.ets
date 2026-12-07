@@ -34,7 +34,11 @@ struct ViewerPage {
   }
 
   async aboutToAppear(): Promise<void> {
-    const params = router.getParams() as ViewerParams;
+    const params = router.getParams() as ViewerParams | undefined;
+    if (params === undefined || !params.id) {
+      this.loadText = '作品不存在';
+      return;
+    }
     this.workId = params.id;
     const work: WorkItem | null = WorksStore.get(this.workId);
     this.work = work;
@@ -56,6 +60,13 @@ struct ViewerPage {
       this.loadText = '';
     } catch (e) {
       this.loadText = '模型加载失败';
+    }
+  }
+
+  aboutToDisappear(): void {
+    if (this.scene !== null) {
+      this.scene.destroy();
+      this.scene = null;
     }
   }
 
@@ -96,11 +107,20 @@ struct ViewerPage {
       if (uris.length === 0) {
         return;
       }
-      const src = fileIo.openSync(this.work.modelFile, fileIo.OpenMode.READ_ONLY);
-      const dst = fileIo.openSync(uris[0], fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
-      fileIo.copyFileSync(src.fd, dst.fd);
-      fileIo.closeSync(src);
-      fileIo.closeSync(dst);
+      let src: fileIo.File | null = null;
+      let dst: fileIo.File | null = null;
+      try {
+        src = fileIo.openSync(this.work.modelFile, fileIo.OpenMode.READ_ONLY);
+        dst = fileIo.openSync(uris[0], fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
+        fileIo.copyFileSync(src.fd, dst.fd);
+      } finally {
+        if (dst !== null) {
+          fileIo.closeSync(dst);
+        }
+        if (src !== null) {
+          fileIo.closeSync(src);
+        }
+      }
       promptAction.showToast({ message: '模型文件已导出' });
     } catch (e) {
       promptAction.showToast({ message: '导出失败' });

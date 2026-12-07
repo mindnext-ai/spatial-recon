@@ -20,6 +20,7 @@ struct CapturePage {
   @State errorText: string = '';
   private workId: string = '';
   private keepSession: boolean = false;
+  private disappeared: boolean = false;
   private pollTimer: number = -1;
   private xController: XComponentController = new XComponentController();
 
@@ -36,6 +37,9 @@ struct CapturePage {
     const atManager: abilityAccessCtrl.AtManager = abilityAccessCtrl.createAtManager();
     const perms: Permissions[] = ['ohos.permission.CAMERA'];
     const res = await atManager.requestPermissionsFromUser(ctx, perms);
+    if (this.disappeared) {
+      return;
+    }
     if (res.authResults.length === 0 || res.authResults[0] !== 0) {
       this.errorText = '需要相机权限才能拍摄重建';
       return;
@@ -61,6 +65,7 @@ struct CapturePage {
   }
 
   aboutToDisappear(): void {
+    this.disappeared = true;
     if (this.pollTimer >= 0) {
       clearInterval(this.pollTimer);
       this.pollTimer = -1;
