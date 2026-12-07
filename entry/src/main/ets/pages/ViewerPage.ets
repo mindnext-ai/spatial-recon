@@ -28,6 +28,7 @@ struct ViewerPage {
   @State loadText: string = '模型加载中';
   @State exporting: boolean = false;
   private workId: string = '';
+  private disappeared: boolean = false;
 
   private pal(): Palette {
     return palette(this.sysDark);
@@ -48,6 +49,10 @@ struct ViewerPage {
     }
     try {
       const scene: Scene = await Scene.load();
+      if (this.disappeared) {
+        scene.destroy();
+        return;
+      }
       const renderContext = Scene.getDefaultRenderContext();
       if (renderContext !== null) {
         await renderContext.loadPlugin(spatialRender.GSPlugin.PLUGIN_ID);
@@ -56,6 +61,10 @@ struct ViewerPage {
       const camera: Camera = await scene.getResourceFactory().createCamera({ name: 'mainCamera' });
       camera.position = { x: 0, y: 0.2, z: 2.2 };
       camera.enabled = true;
+      if (this.disappeared) {
+        scene.destroy();
+        return;
+      }
       this.scene = scene;
       this.loadText = '';
     } catch (e) {
@@ -64,6 +73,7 @@ struct ViewerPage {
   }
 
   aboutToDisappear(): void {
+    this.disappeared = true;
     if (this.scene !== null) {
       this.scene.destroy();
       this.scene = null;

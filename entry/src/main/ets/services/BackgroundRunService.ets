@@ -10,11 +10,13 @@ import { SettingsStore } from './SettingsStore';
  */
 export class BackgroundRunService {
   private static running: boolean = false;
+  private static generation: number = 0;
 
   static async start(ctx: common.UIAbilityContext): Promise<void> {
     if (!SettingsStore.bgRun() || BackgroundRunService.running) {
       return;
     }
+    const gen: number = ++BackgroundRunService.generation;
     try {
       const want: Want = {
         deviceId: '',
@@ -26,8 +28,15 @@ export class BackgroundRunService {
         actionType: wantAgent.OperationType.START_ABILITY,
         requestCode: 0
       });
+      if (gen !== BackgroundRunService.generation) {
+        return;
+      }
       await backgroundTaskManager.startBackgroundRunning(ctx,
         backgroundTaskManager.BackgroundMode.DATA_TRANSFER, agent);
+      if (gen !== BackgroundRunService.generation) {
+        await backgroundTaskManager.stopBackgroundRunning(ctx).catch((): void => {});
+        return;
+      }
       BackgroundRunService.running = true;
       hilog.info(0x0000, 'SPATIAL_BG', 'background running started');
     } catch (e) {
@@ -36,6 +45,7 @@ export class BackgroundRunService {
   }
 
   static async stop(ctx: common.UIAbilityContext): Promise<void> {
+    BackgroundRunService.generation++;
     if (!BackgroundRunService.running) {
       return;
     }

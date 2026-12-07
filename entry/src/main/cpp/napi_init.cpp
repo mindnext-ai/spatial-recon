@@ -40,6 +40,7 @@
 namespace {
 
 // ---------------- 全局状态 ----------------
+std::mutex g_reconMutex;
 HMS_SpatialRecon_Session *g_recon = nullptr;
 AREngine_ARSession *g_ar = nullptr;
 AREngine_ARFrame *g_arFrame = nullptr;
@@ -50,9 +51,9 @@ HMS_SpatialRecon_ModelWriteInfo g_writeInfo;
 std::thread g_arThread;
 std::atomic<bool> g_threadRun {false};
 std::atomic<bool> g_capturing {false};
-std::atomic<bool> g_resetStats {false};
 std::atomic<int> g_framesPushed {0};
 std::atomic<int> g_tracking {0}; // 0 未知 / 1 跟踪中 / 2 受限或丢失
+std::mutex g_statsMutex;
 bool g_buckets[36] = {false};
 double g_centroid[3] = {0, 0, 0};
 long g_centroidCount = 0;
@@ -64,7 +65,7 @@ uint64_t g_surfW = 0;
 uint64_t g_surfH = 0;
 uint64_t g_surfaceGen = 0;
 std::atomic<bool> g_surfaceReady {false};
-std::atomic<bool> g_geomDirty {false};
+bool g_geomDirty = false;
 
 // EGL / GL（仅 AR 线程访问）
 EGLDisplay g_eglDisplay = EGL_NO_DISPLAY;
@@ -78,8 +79,10 @@ bool g_arPaused = false;
 
 // Promise 兑现（重建 / 另存各一份）
 struct PromiseSlot {
+    std::mutex mutex;
     napi_deferred deferred = nullptr;
     napi_threadsafe_function tsfn = nullptr;
+    bool active = false;
 };
 PromiseSlot g_rebuildSlot;
 PromiseSlot g_saveSlot;
@@ -87,24 +90,43 @@ PromiseSlot g_saveSlot;
 void ResolveInJs(napi_env env, napi_value jsCb, void *context, void *data) {
     auto *slot = static_cast<PromiseSlot *>(context);
     int status = static_cast<int>(reinterpret_cast<intptr_t>(data));
-    if (env != nullptr && slot != nullptr && slot->deferred != nullptr) {
+    if (slot == nullptr) {
+        return;
+    }
+    napi_deferred deferred = nullptr;
+    napi_threadsafe_function tsfn = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(slot->mutex);
+        deferred = slot->deferred;
+        slot->deferred = nullptr;
+        tsfn = slot->tsfn;
+        slot->tsfn = nullptr;
+        slot->active = false;
+    }
+    if (env != nullptr && deferred != nullptr) {
         napi_value result = nullptr;
         napi_create_int32(env, status, &result);
-        napi_resolve_deferred(env, slot->deferred, result);
-        slot->deferred = nullptr;
+        napi_resolve_deferred(env, deferred, result);
     }
-    if (slot != nullptr && slot->tsfn != nullptr) {
-        napi_release_threadsafe_function(slot->tsfn, napi_tsfn_release);
-        slot->tsfn = nullptr;
+    if (tsfn != nullptr) {
+        napi_release_threadsafe_function(tsfn, napi_tsfn_release);
     }
 }
 
 void NotifyFinish(PromiseSlot *slot, HMS_SpatialReconStatus status) {
-    if (slot == nullptr || slot->tsfn == nullptr) {
-        OH_LOG_ERROR(LOG_APP, "NotifyFinish dropped: tsfn null, status=%{public}d", status);
+    if (slot == nullptr) {
         return;
     }
-    napi_call_threadsafe_function(slot->tsfn, reinterpret_cast<void *>(static_cast<intptr_t>(status)),
+    napi_threadsafe_function tsfn = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(slot->mutex);
+        if (!slot->active || slot->tsfn == nullptr) {
+            return;
+        }
+        tsfn = slot->tsfn;
+        slot->active = false;
+    }
+    napi_call_threadsafe_function(tsfn, reinterpret_cast<void *>(static_cast<intptr_t>(status)),
         napi_tsfn_blocking);
 }
 
@@ -147,26 +169,47 @@ void DestroyWindowSurface() {
     }
 }
 
+void CleanupGl() {
+    DestroyWindowSurface();
+    if (g_eglDisplay != EGL_NO_DISPLAY) {
+        if (g_eglContext != EGL_NO_CONTEXT) {
+            eglDestroyContext(g_eglDisplay, g_eglContext);
+            g_eglContext = EGL_NO_CONTEXT;
+        }
+        eglTerminate(g_eglDisplay);
+        g_eglDisplay = EGL_NO_DISPLAY;
+    }
+    g_eglConfig = nullptr;
+    g_program = 0;
+    g_camTexture = 0;
+    g_textureBound = false;
+}
+
 bool EnsureGlSurface(OHNativeWindow *win) {
     if (win == nullptr) {
         return false;
     }
     if (g_eglDisplay == EGL_NO_DISPLAY) {
-        g_eglDisplay = eglGetDisplay(EGL_DEFAULT_DISPLAY);
-        if (g_eglDisplay == EGL_NO_DISPLAY) {
+        EGLDisplay display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
+        if (display == EGL_NO_DISPLAY) {
             return false;
         }
-        eglInitialize(g_eglDisplay, nullptr, nullptr);
+        if (!eglInitialize(display, nullptr, nullptr)) {
+            return false;
+        }
+        g_eglDisplay = display;
         const EGLint configAttribs[] = {EGL_SURFACE_TYPE, EGL_WINDOW_BIT, EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8,
             EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8, EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT, EGL_NONE};
         EGLint numConfigs = 0;
-        eglChooseConfig(g_eglDisplay, configAttribs, &g_eglConfig, 1, &numConfigs);
-        if (numConfigs <= 0 || g_eglConfig == nullptr) {
+        if (!eglChooseConfig(g_eglDisplay, configAttribs, &g_eglConfig, 1, &numConfigs) ||
+            numConfigs <= 0 || g_eglConfig == nullptr) {
+            CleanupGl();
             return false;
         }
         const EGLint ctxAttribs[] = {EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE};
         g_eglContext = eglCreateContext(g_eglDisplay, g_eglConfig, EGL_NO_CONTEXT, ctxAttribs);
         if (g_eglContext == EGL_NO_CONTEXT) {
+            CleanupGl();
             return false;
         }
     }
@@ -252,7 +295,6 @@ bool CreateArSession(napi_env env, uint64_t surfW, uint64_t surfH) {
         HMS_AREngine_ARSession_SetDisplayGeometry(g_ar, static_cast<AREngine_ARPoseType>(0),
             static_cast<int32_t>(surfW), static_cast<int32_t>(surfH));
     }
-    g_geomDirty.store(false);
     HMS_AREngine_ARFrame_Create(g_ar, &g_arFrame);
     HMS_AREngine_ARSession_Resume(g_ar);
     g_arPaused = false;
@@ -263,6 +305,7 @@ void UpdateCoverage(const float raw[7]) {
     double x = raw[4];
     double y = raw[5];
     double z = raw[6];
+    std::lock_guard<std::mutex> lock(g_statsMutex);
     g_centroidCount++;
     double n = static_cast<double>(g_centroidCount);
     g_centroid[0] += (x - g_centroid[0]) / n;
@@ -284,6 +327,7 @@ void UpdateCoverage(const float raw[7]) {
 }
 
 double CoverageRatio() {
+    std::lock_guard<std::mutex> lock(g_statsMutex);
     int filled = 0;
     for (bool b : g_buckets) {
         if (b) {
@@ -294,6 +338,7 @@ double CoverageRatio() {
 }
 
 void ResetCoverageStats() {
+    std::lock_guard<std::mutex> lock(g_statsMutex);
     g_centroidCount = 0;
     g_centroid[0] = g_centroid[1] = g_centroid[2] = 0;
     for (bool &b : g_buckets) {
@@ -316,32 +361,39 @@ void ArThreadMain(napi_env env) {
             usleep(30 * 1000);
             continue;
         }
-        OHNativeWindow *win = nullptr;
         uint64_t surfW = 0;
         uint64_t surfH = 0;
-        uint64_t gen = 0;
+        bool geomDirty = false;
+        bool surfaceValid = true;
+        bool glOk = true;
         {
             std::lock_guard<std::mutex> lock(g_surfaceMutex);
-            win = g_window;
-            surfW = g_surfW;
-            surfH = g_surfH;
-            gen = g_surfaceGen;
+            if (!g_surfaceReady.load() || g_window == nullptr) {
+                surfaceValid = false;
+            } else {
+                surfW = g_surfW;
+                surfH = g_surfH;
+                if (g_surfaceGen != boundGen || g_eglSurface == EGL_NO_SURFACE) {
+                    glOk = EnsureGlSurface(g_window);
+                    if (glOk) {
+                        boundGen = g_surfaceGen;
+                    }
+                }
+                if (glOk && g_geomDirty) {
+                    geomDirty = true;
+                    g_geomDirty = false;
+                }
+            }
         }
-        if (win == nullptr) {
+        if (!surfaceValid) {
             usleep(30 * 1000);
             continue;
         }
-        if (gen != boundGen || g_eglSurface == EGL_NO_SURFACE) {
-            if (!EnsureGlSurface(win)) {
-                usleep(100 * 1000);
-                continue;
-            }
-            boundGen = gen;
+        if (!glOk) {
+            usleep(100 * 1000);
+            continue;
         }
         if (g_capturing.load()) {
-            if (g_resetStats.exchange(false)) {
-                ResetCoverageStats();
-            }
             if (g_ar == nullptr) {
                 if (!CreateArSession(env, surfW, surfH)) {
                     usleep(500 * 1000); // 创建失败退避，避免日志刷屏
@@ -352,7 +404,7 @@ void ArThreadMain(napi_env env) {
             }
         }
         if (g_ar != nullptr && g_arFrame != nullptr && !g_arPaused) {
-            if (g_geomDirty.exchange(false) && surfW > 0 && surfH > 0) {
+            if (geomDirty && surfW > 0 && surfH > 0) {
                 HMS_AREngine_ARSession_SetDisplayGeometry(g_ar, static_cast<AREngine_ARPoseType>(0),
                     static_cast<int32_t>(surfW), static_cast<int32_t>(surfH));
             }
@@ -368,10 +420,16 @@ void ArThreadMain(napi_env env) {
                     AREngine_ARTrackingState trackState = ARENGINE_TRACKING_STATE_STOPPED;
                     HMS_AREngine_ARCamera_GetTrackingState(g_ar, camera, &trackState);
                     g_tracking.store(trackState == ARENGINE_TRACKING_STATE_TRACKING ? 1 : 2);
-                    if (trackState == ARENGINE_TRACKING_STATE_TRACKING && g_capturing.load() &&
-                        g_recon != nullptr) {
-                        if (HMS_SpatialRecon_PushARFrame(g_recon, g_ar, g_arFrame) ==
-                            SPATIAL_RECON_STATUS_SUCCESS) {
+                    if (trackState == ARENGINE_TRACKING_STATE_TRACKING && g_capturing.load()) {
+                        bool pushed = false;
+                        {
+                            std::lock_guard<std::mutex> reconLock(g_reconMutex);
+                            if (g_capturing.load() && g_recon != nullptr) {
+                                pushed = HMS_SpatialRecon_PushARFrame(g_recon, g_ar, g_arFrame) ==
+                                         SPATIAL_RECON_STATUS_SUCCESS;
+                            }
+                        }
+                        if (pushed) {
                             g_framesPushed.fetch_add(1);
                         }
                         float identity[7] = {0, 0, 0, 1, 0, 0, 0};
@@ -394,22 +452,7 @@ void ArThreadMain(napi_env env) {
         }
         DrawPreview(surfW, surfH);
     }
-    if (g_eglDisplay != EGL_NO_DISPLAY) {
-        eglMakeCurrent(g_eglDisplay, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
-        if (g_eglSurface != EGL_NO_SURFACE) {
-            eglDestroySurface(g_eglDisplay, g_eglSurface);
-            g_eglSurface = EGL_NO_SURFACE;
-        }
-        if (g_eglContext != EGL_NO_CONTEXT) {
-            eglDestroyContext(g_eglDisplay, g_eglContext);
-            g_eglContext = EGL_NO_CONTEXT;
-        }
-        eglTerminate(g_eglDisplay);
-        g_eglDisplay = EGL_NO_DISPLAY;
-    }
-    g_textureBound = false;
-    g_camTexture = 0;
-    g_program = 0;
+    CleanupGl();
 }
 
 // ---------------- XComponent 回调 ----------------
@@ -418,14 +461,14 @@ void OnSurfaceCreated(OH_NativeXComponent *component, void *window) {
     g_window = static_cast<OHNativeWindow *>(window);
     OH_NativeXComponent_GetXComponentSize(component, window, &g_surfW, &g_surfH);
     g_surfaceGen++;
-    g_geomDirty.store(true);
+    g_geomDirty = true;
     g_surfaceReady.store(true);
 }
 
 void OnSurfaceChanged(OH_NativeXComponent *component, void *window) {
     std::lock_guard<std::mutex> lock(g_surfaceMutex);
     OH_NativeXComponent_GetXComponentSize(component, window, &g_surfW, &g_surfH);
-    g_geomDirty.store(true);
+    g_geomDirty = true;
 }
 
 void OnSurfaceDestroyed(OH_NativeXComponent * /*component*/, void * /*window*/) {
@@ -458,19 +501,39 @@ bool ReadStringArg(napi_env env, napi_value arg, std::string &out) {
 
 napi_value MakePromise(napi_env env, PromiseSlot *slot, const char *name) {
     napi_value promise = nullptr;
-    napi_create_promise(env, &slot->deferred, &promise);
+    napi_deferred newDeferred = nullptr;
+    napi_create_promise(env, &newDeferred, &promise);
     napi_value jsFn = nullptr;
     // TSFN 的 JS 回调：由 ResolveInJs 直接兑现 deferred，这里给一个空函数占位
     napi_create_function(env, name, NAPI_AUTO_LENGTH,
         [](napi_env, napi_callback_info) -> napi_value { return nullptr; }, nullptr, &jsFn);
     napi_value resourceName = nullptr;
     napi_create_string_utf8(env, name, NAPI_AUTO_LENGTH, &resourceName);
+    napi_threadsafe_function newTsfn = nullptr;
     napi_status tsfnStatus = napi_create_threadsafe_function(env, jsFn, nullptr, resourceName, 0, 1, nullptr,
-        nullptr, slot, ResolveInJs, &slot->tsfn);
+        nullptr, slot, ResolveInJs, &newTsfn);
     if (tsfnStatus != napi_ok) {
         // TSFN 建不出来时 NotifyFinish 会静默丢弃，Promise 永不兑现，必须留日志
         OH_LOG_ERROR(LOG_APP, "create TSFN failed %{public}d", static_cast<int>(tsfnStatus));
-        slot->tsfn = nullptr;
+        newTsfn = nullptr;
+    }
+    napi_deferred oldDeferred = nullptr;
+    napi_threadsafe_function oldTsfn = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(slot->mutex);
+        oldDeferred = slot->deferred;
+        oldTsfn = slot->tsfn;
+        slot->deferred = newDeferred;
+        slot->tsfn = newTsfn;
+        slot->active = (newTsfn != nullptr);
+    }
+    if (oldDeferred != nullptr) {
+        napi_value err = nullptr;
+        napi_create_int32(env, SPATIAL_RECON_STATUS_STAGE_NOT_INITIALIZED, &err);
+        napi_resolve_deferred(env, oldDeferred, err);
+    }
+    if (oldTsfn != nullptr) {
+        napi_release_threadsafe_function(oldTsfn, napi_tsfn_release);
     }
     return promise;
 }
@@ -488,6 +551,10 @@ napi_value CreateSession(napi_env env, napi_callback_info info) {
     if (argc < 1 || !ReadStringArg(env, args[0], workPath)) {
         return MakeInt(env, SPATIAL_RECON_STATUS_INVALID_WORK_PATH);
     }
+    g_capturing.store(false);
+    NotifyFinish(&g_rebuildSlot, SPATIAL_RECON_STATUS_STAGE_NOT_INITIALIZED);
+    NotifyFinish(&g_saveSlot, SPATIAL_RECON_STATUS_STAGE_NOT_INITIALIZED);
+    std::lock_guard<std::mutex> reconLock(g_reconMutex);
     if (g_recon != nullptr) {
         // 单会话：新作品开始前先销毁旧会话（查看页的运镜导出须在此之前完成）
         HMS_SpatialRecon_DestroySession(g_recon);
@@ -500,12 +567,15 @@ napi_value CreateSession(napi_env env, napi_callback_info info) {
 }
 
 napi_value StartCapture(napi_env env, napi_callback_info /*info*/) {
-    if (g_recon == nullptr) {
-        return MakeInt(env, SPATIAL_RECON_STATUS_STAGE_NOT_INITIALIZED);
+    {
+        std::lock_guard<std::mutex> reconLock(g_reconMutex);
+        if (g_recon == nullptr) {
+            return MakeInt(env, SPATIAL_RECON_STATUS_STAGE_NOT_INITIALIZED);
+        }
     }
     g_framesPushed.store(0);
     g_tracking.store(0);
-    g_resetStats.store(true);
+    ResetCoverageStats();
     g_capturing.store(true);
     if (!g_threadRun.load()) {
         g_threadRun.store(true);
@@ -538,7 +608,9 @@ napi_value StartRebuild(napi_env env, napi_callback_info info) {
     size_t argc = 1;
     napi_value args[1] = {nullptr};
     napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
-    if (g_recon == nullptr || argc < 1 || !ReadStringArg(env, args[0], g_modelFile)) {
+    g_capturing.store(false);
+    std::string modelFile;
+    if (argc < 1 || !ReadStringArg(env, args[0], modelFile)) {
         napi_value promise = nullptr;
         napi_deferred deferred = nullptr;
         napi_create_promise(env, &deferred, &promise);
@@ -547,7 +619,17 @@ napi_value StartRebuild(napi_env env, napi_callback_info info) {
         napi_resolve_deferred(env, deferred, err);
         return promise;
     }
-    g_capturing.store(false);
+    std::lock_guard<std::mutex> reconLock(g_reconMutex);
+    if (g_recon == nullptr) {
+        napi_value promise = nullptr;
+        napi_deferred deferred = nullptr;
+        napi_create_promise(env, &deferred, &promise);
+        napi_value err = nullptr;
+        napi_create_int32(env, SPATIAL_RECON_STATUS_STAGE_NOT_INITIALIZED, &err);
+        napi_resolve_deferred(env, deferred, err);
+        return promise;
+    }
+    g_modelFile = modelFile;
     napi_value promise = MakePromise(env, &g_rebuildSlot, "rebuildDone");
     g_writeInfo.longitude = 0.0f;
     g_writeInfo.latitude = 0.0f;
@@ -565,8 +647,11 @@ napi_value StartRebuild(napi_env env, napi_callback_info info) {
 napi_value GetProgress(napi_env env, napi_callback_info /*info*/) {
     float progress = 0.0f;
     HMS_SpatialReconStage stage = SPATIAL_RECON_STAGE_UNKNOWN;
-    if (g_recon != nullptr) {
-        HMS_SpatialRecon_GetProgress(g_recon, &progress, &stage);
+    {
+        std::lock_guard<std::mutex> reconLock(g_reconMutex);
+        if (g_recon != nullptr) {
+            HMS_SpatialRecon_GetProgress(g_recon, &progress, &stage);
+        }
     }
     napi_value obj = nullptr;
     napi_create_object(env, &obj);
@@ -580,6 +665,7 @@ napi_value GetProgress(napi_env env, napi_callback_info /*info*/) {
 }
 
 napi_value PauseSession(napi_env env, napi_callback_info /*info*/) {
+    std::lock_guard<std::mutex> reconLock(g_reconMutex);
     if (g_recon == nullptr) {
         return MakeInt(env, SPATIAL_RECON_STATUS_STAGE_NOT_INITIALIZED);
     }
@@ -587,6 +673,7 @@ napi_value PauseSession(napi_env env, napi_callback_info /*info*/) {
 }
 
 napi_value ResumeSession(napi_env env, napi_callback_info /*info*/) {
+    std::lock_guard<std::mutex> reconLock(g_reconMutex);
     if (g_recon == nullptr) {
         return MakeInt(env, SPATIAL_RECON_STATUS_STAGE_NOT_INITIALIZED);
     }
@@ -601,6 +688,7 @@ napi_value SetRunningMode(napi_env env, napi_callback_info info) {
     if (argc >= 1) {
         napi_get_value_int32(env, args[0], &mode);
     }
+    std::lock_guard<std::mutex> reconLock(g_reconMutex);
     if (g_recon == nullptr) {
         return MakeInt(env, SPATIAL_RECON_STATUS_STAGE_NOT_INITIALIZED);
     }
@@ -621,6 +709,7 @@ napi_value SaveResult(napi_env env, napi_callback_info info) {
         napi_get_value_int32(env, args[1], &format);
     }
     napi_value promise = MakePromise(env, &g_saveSlot, "saveDone");
+    std::lock_guard<std::mutex> reconLock(g_reconMutex);
     if (g_recon == nullptr || file.empty()) {
         NotifyFinish(&g_saveSlot, SPATIAL_RECON_STATUS_STAGE_NOT_INITIALIZED);
         return promise;
@@ -644,7 +733,10 @@ napi_value DestroySession(napi_env env, napi_callback_info /*info*/) {
     // Update 可能是阻塞调用，强行 join 有挂死风险；线程在无表面时
     // 空转等待，下次采集直接 Resume 复用 AR 会话。
     g_capturing.store(false);
+    NotifyFinish(&g_rebuildSlot, SPATIAL_RECON_STATUS_STAGE_NOT_INITIALIZED);
+    NotifyFinish(&g_saveSlot, SPATIAL_RECON_STATUS_STAGE_NOT_INITIALIZED);
     int32_t result = SPATIAL_RECON_STATUS_SUCCESS;
+    std::lock_guard<std::mutex> reconLock(g_reconMutex);
     if (g_recon != nullptr) {
         result = static_cast<int32_t>(HMS_SpatialRecon_DestroySession(g_recon));
         g_recon = nullptr;

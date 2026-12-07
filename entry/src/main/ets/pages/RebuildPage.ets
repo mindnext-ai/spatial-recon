@@ -140,6 +140,7 @@ struct RebuildPage {
   }
 
   aboutToDisappear(): void {
+    this.settled = true;
     this.clearPollTimer();
     if (!this.done) {
       const ctx = AppStorage.get<common.UIAbilityContext>('appContext');
