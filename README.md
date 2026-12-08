@@ -7,6 +7,12 @@
 - 界面：HDS 沉浸光感浮动页签、智感握姿创建钮、WaterFlow 作品流；蓝白（浅色）/ 蓝黑（深色）
 - 设备要求：麒麟 9020 / 9030 系列及后续芯片、HarmonyOS NEXT 真机（重建能力仅端侧）
 
+## 分支与合并全景
+
+![分支与合并全景](https://graph.mindnext.cn/graph/mindnext-ai/spatial-recon.svg)
+
+> 图由自托管的 git-graph-service 按仓库最新提交实时生成；GitHub 图片代理有约 5 分钟缓存，合并新 PR 后稍候即自动更新。
+
 ## 开发流程
 
 规范化开发，一律走 GitHub：
