@@ -53,13 +53,30 @@ export class WorksStore {
     WorksStore.persist();
   }
 
+  private static removeDirRecursive(dir: string): void {
+    try {
+      if (!fileIo.accessSync(dir)) {
+        return;
+      }
+      const entries: string[] = fileIo.listFileSync(dir);
+      for (const name of entries) {
+        const child: string = `${dir}/${name}`;
+        if (fileIo.statSync(child).isDirectory()) {
+          WorksStore.removeDirRecursive(child);
+        } else {
+          fileIo.unlinkSync(child);
+        }
+      }
+      fileIo.rmdirSync(dir);
+    } catch (e) {
+      // 清理失败不影响主流程
+    }
+  }
+
   static remove(id: string): void {
     WorksStore.items = WorksStore.items.filter((it: WorkItem) => it.id !== id);
     WorksStore.persist();
-    const dir: string = `${WorksStore.rootDir}/${id}`;
-    if (fileIo.accessSync(dir)) {
-      fileIo.rmdirSync(dir);
-    }
+    WorksStore.removeDirRecursive(`${WorksStore.rootDir}/${id}`);
   }
 
   /** 运镜视频导出后回填路径 */

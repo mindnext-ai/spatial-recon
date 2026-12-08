@@ -28,13 +28,18 @@ struct ViewerPage {
   @State loadText: string = '模型加载中';
   @State exporting: boolean = false;
   private workId: string = '';
+  private disappeared: boolean = false;
 
   private pal(): Palette {
     return palette(this.sysDark);
   }
 
   async aboutToAppear(): Promise<void> {
-    const params = router.getParams() as ViewerParams;
+    const params = router.getParams() as ViewerParams | undefined;
+    if (params === undefined || !params.id) {
+      this.loadText = '作品不存在';
+      return;
+    }
     this.workId = params.id;
     const work: WorkItem | null = WorksStore.get(this.workId);
     this.work = work;
@@ -44,6 +49,10 @@ struct ViewerPage {
     }
     try {
       const scene: Scene = await Scene.load();
+      if (this.disappeared) {
+        scene.destroy();
+        return;
+      }
       const renderContext = Scene.getDefaultRenderContext();
       if (renderContext !== null) {
         await renderContext.loadPlugin(spatialRender.GSPlugin.PLUGIN_ID);
@@ -52,10 +61,22 @@ struct ViewerPage {
       const camera: Camera = await scene.getResourceFactory().createCamera({ name: 'mainCamera' });
       camera.position = { x: 0, y: 0.2, z: 2.2 };
       camera.enabled = true;
+      if (this.disappeared) {
+        scene.destroy();
+        return;
+      }
       this.scene = scene;
       this.loadText = '';
     } catch (e) {
       this.loadText = '模型加载失败';
+    }
+  }
+
+  aboutToDisappear(): void {
+    this.disappeared = true;
+    if (this.scene !== null) {
+      this.scene.destroy();
+      this.scene = null;
     }
   }
 
@@ -96,11 +117,20 @@ struct ViewerPage {
       if (uris.length === 0) {
         return;
       }
-      const src = fileIo.openSync(this.work.modelFile, fileIo.OpenMode.READ_ONLY);
-      const dst = fileIo.openSync(uris[0], fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
-      fileIo.copyFileSync(src.fd, dst.fd);
-      fileIo.closeSync(src);
-      fileIo.closeSync(dst);
+      let src: fileIo.File | null = null;
+      let dst: fileIo.File | null = null;
+      try {
+        src = fileIo.openSync(this.work.modelFile, fileIo.OpenMode.READ_ONLY);
+        dst = fileIo.openSync(uris[0], fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
+        fileIo.copyFileSync(src.fd, dst.fd);
+      } finally {
+        if (dst !== null) {
+          fileIo.closeSync(dst);
+        }
+        if (src !== null) {
+          fileIo.closeSync(src);
+        }
+      }
       promptAction.showToast({ message: '模型文件已导出' });
     } catch (e) {
       promptAction.showToast({ message: '导出失败' });

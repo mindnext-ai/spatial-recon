@@ -39,9 +39,15 @@ struct RebuildPage {
   }
 
   aboutToAppear(): void {
-    const params = router.getParams() as RebuildParams;
+    const params = router.getParams() as RebuildParams | undefined;
+    if (params === undefined || !params.id) {
+      this.settled = true;
+      this.failed = true;
+      this.statusText = '参数无效';
+      return;
+    }
     this.workId = params.id;
-    this.frames = params.frames;
+    this.frames = params.frames ?? 0;
     const ctx = AppStorage.get<common.UIAbilityContext>('appContext');
     if (ctx !== undefined) {
       BackgroundRunService.start(ctx);
@@ -87,11 +93,19 @@ struct RebuildPage {
       });
   }
 
+  private clearPollTimer(): void {
+    if (this.pollTimer >= 0) {
+      clearInterval(this.pollTimer);
+      this.pollTimer = -1;
+    }
+  }
+
   private finishSuccess(): void {
     if (this.settled) {
       return;
     }
     this.settled = true;
+    this.clearPollTimer();
     this.progress = 1;
     this.done = true;
     this.statusText = '重建完成';
@@ -120,14 +134,23 @@ struct RebuildPage {
       return;
     }
     this.settled = true;
+    this.clearPollTimer();
     this.failed = true;
     this.statusText = status === 801 ? '当前设备不支持 3D 重建' : `重建失败（${status}）`;
   }
 
   aboutToDisappear(): void {
-    if (this.pollTimer >= 0) {
-      clearInterval(this.pollTimer);
-      this.pollTimer = -1;
+    this.settled = true;
+    this.clearPollTimer();
+    if (!this.done) {
+      const ctx = AppStorage.get<common.UIAbilityContext>('appContext');
+      if (ctx !== undefined) {
+        BackgroundRunService.stop(ctx);
+      }
+      ReconService.destroySession();
+      if (this.workId !== '') {
+        WorksStore.remove(this.workId);
+      }
     }
   }
 
@@ -184,8 +207,8 @@ struct RebuildPage {
         .margin({ top: 28 })
 
       Column() {
-        this.StepRow('关键帧与位姿', this.done ? 2 : (this.stage >= 1 ? 1 : 0))
-        this.StepRow('高斯优化重建', this.done ? 2 : (this.stage === 1 ? 1 : (this.stage >= 3 ? 2 : 0)))
+        this.StepRow('关键帧与位姿', this.done || this.stage >= 3 ? 2 : (this.stage >= 1 ? 1 : 0))
+        this.StepRow('高斯优化重建', this.done || this.stage >= 3 ? 2 : (this.stage === 1 || this.stage === 2 ? 1 : 0))
         this.StepRow('保存 PLY 模型', this.done ? 2 : (this.stage === 4 ? 1 : 0))
       }
       .width('100%')
