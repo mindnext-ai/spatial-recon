@@ -7,4 +7,6 @@ oh_modules/
 *.hap
 *.hsp
 *.har
+__pycache__/
+*.pyc
 .DS_Store
