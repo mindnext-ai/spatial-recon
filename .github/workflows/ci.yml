@@ -1,54 +1,74 @@
 name: CI
 
+# PR 检查只做「不依赖鸿蒙 SDK 也能跑」的工程契约校验，托管 runner 秒级完成；
+# 需要真实编译时由自托管鸿蒙环境那个 job 负责（默认关闭，见 README「持续集成」）。
+
 on:
   pull_request:
     branches:
       - main
       - develop
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  core-smoke:
-    name: Core Smoke Tests
+  verify:
+    name: 工程契约校验
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - name: Checkout repository
+      - name: 检出代码
         uses: actions/checkout@v4
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: "20"
-          cache: "npm"
+      - name: 打印环境
+        run: python3 --version && git --version
 
-      - name: Install dependencies
-        run: npm ci
+      - name: 校验器自测（变异测试）
+        run: python3 tools/ci/test_verify.py
 
-      - name: Run core smoke tests
-        run: npm run test:smoke
+      - name: 运行校验
+        run: python3 tools/ci/verify.py --root . --report "$RUNNER_TEMP/report.md" --github-annotations
 
-  db-tests:
-    name: DB Tests (Shard ${{ matrix.shard }}/${{ matrix.total }})
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [1, 2]
-        total: [2]
+      - name: 写入 Job Summary
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/report.md" ]; then
+            cat "$RUNNER_TEMP/report.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  build-hap:
+    name: 真机构建（自托管）
+    # 默认跳过。启用条件：
+    #   1) 仓库 Settings → Variables 里设置 HOS_SELFHOSTED=true
+    #   2) 已注册带 DevEco Studio / hvigorw 的 self-hosted runner（windows）
+    # 只对同仓库分支生效，避免 fork PR 在自托管机器上执行任意代码。
+    if: >-
+      vars.HOS_SELFHOSTED == 'true' &&
+      (github.event_name != 'pull_request' ||
+       github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: [self-hosted, harmonyos, windows]
+    timeout-minutes: 40
     steps:
-      - name: Checkout repository
+      - name: 检出代码
         uses: actions/checkout@v4
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
+      - name: 构建 HAP
+        shell: cmd
+        run: hvigorw --mode module -p product=default -p buildMode=debug assembleHap --no-daemon
+
+      - name: 上传构建产物
+        uses: actions/upload-artifact@v4
         with:
-          node-version: "20"
-          cache: "npm"
-
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Run database tests
-        env:
-          TEST_SHARD: ${{ matrix.shard }}
-          TEST_TOTAL_SHARDS: ${{ matrix.total }}
-        run: npm run test:db -- --shard=${{ matrix.shard }}/${{ matrix.total }}
+          name: entry-default-hap
+          path: entry/build/default/outputs/**/*.hap
+          if-no-files-found: warn
+          retention-days: 7
