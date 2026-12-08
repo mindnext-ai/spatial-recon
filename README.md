@@ -18,8 +18,16 @@
 
 本地构建用 DevEco Studio / 命令行工具链打开本目录即可；oh_modules 与 build 产物不入库。
 
-> hvigor 不接受含非 ASCII 字符的项目路径。若仓库所在的磁盘目录带中文（例如
-> `...\软件\...`），命令行构建会报 `Invalid project path`；请复制到纯 ASCII 路径再构建。
+构建注意：
+
+- **不要给 `build-profile.json5` 配 `compileSdkVersion`**。它一旦钉死版本，换一个
+  DevEco 就会报 `00303313 Configuration Error`（本仓库曾钉 26.0.0，在 26.0.1 上直接编不过）。
+  官方模板已不设置该字段，用 IDE 内置 SDK 即可，`compatibleSdkVersion`/`targetSdkVersion`
+  照常写。
+- hvigor 不接受含非 ASCII 字符的项目路径。若仓库所在的磁盘目录带中文（例如
+  `...\软件\...`），命令行构建会报 `Invalid project path`；请复制到纯 ASCII 路径再构建。
+- 打包（`PackageHap`）需要 Java；用 DevEco 自带的 `tools\hvigor\bin\hvigorw.bat`
+  即可，它会自行解析 JDK，不必手动配 `JAVA_HOME`。
 
 ## 持续集成（PR 检查）
 
@@ -33,14 +41,15 @@
   AppStorage 键是否声明、相对 import 可解析、行尾编码、密钥与构建产物误入库、
   workflow 脚本引用。失败会在 PR 上以行内注解标出文件与行号，并写入 Job Summary。
   `tools/ci/test_verify.py` 用 13 个变异用例保证校验器本身不会「永远绿」。
-- **真机构建**（自托管，默认跳过）：真实 `hvigorw assembleHap` 需要 DevEco Studio
-  与鸿蒙 SDK，GitHub 托管 runner 不具备，因此只在自建 runner 上跑。启用方法：
+- **真机构建**（自托管，默认跳过）：真实 `assembleHap` 需要 DevEco Studio 与鸿蒙 SDK，
+  GitHub 托管 runner 不具备，因此只在自建 runner 上跑。启用方法：
   1. 在装有 DevEco 的 Windows 机器上注册 self-hosted runner，打 `harmonyos`、`windows`
-     标签，并保证 `hvigorw` 在 PATH；
+     标签，并把 DevEco 安装目录配到环境变量 `DEVECO_HOME`；
   2. 仓库 Settings → Secrets and variables → Actions → Variables 新增
      `HOS_SELFHOSTED = true`。
   未设置该变量时该 job 显示为 skipped，不阻塞 PR（且只对同仓库分支生效，防止 fork PR
-  在自托管机器上执行任意代码）。
+  在自托管机器上执行任意代码）。26.x 的 DevEco 模板不再生成项目级 `hvigorw` 包装脚本，
+  所以 job 直接调 `%DEVECO_HOME%\tools\hvigor\bin\hvigorw.bat`，它自带 JDK 解析。
 
 本地自检：
 

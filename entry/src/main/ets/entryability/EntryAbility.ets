@@ -2,6 +2,7 @@ import { AbilityConstant, Configuration, ConfigurationConstant, UIAbility, Want 
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { window } from '@kit.ArkUI';
 import { palette } from '../common/Theme';
+import { ReconService } from '../services/ReconService';
 
 const DOMAIN: number = 0x0000;
 const TAG: string = 'SpatialRecon';
@@ -80,11 +81,29 @@ export default class EntryAbility extends UIAbility {
     hilog.info(DOMAIN, TAG, 'Ability onWindowStageDestroy');
   }
 
+  /**
+   * 重建会话存活时同步引擎运行模式：切后台/锁屏后应当按后台口径跑，
+   * 而不是继续按前台满速，否则"后台重建"只解决了 OS 不挂起、功耗策略仍是错的。
+   */
+  private syncReconRunningMode(background: boolean): void {
+    try {
+      if (ReconService.hasSession()) {
+        const code: number = ReconService.setRunningMode(background);
+        hilog.info(DOMAIN, TAG, `recon runningMode bg=%{public}s code=%{public}d`,
+          String(background), code);
+      }
+    } catch (error) {
+      hilog.warn(DOMAIN, TAG, `setRunningMode failed: ${JSON.stringify(error)}`);
+    }
+  }
+
   onForeground(): void {
     hilog.info(DOMAIN, TAG, 'Ability onForeground');
+    this.syncReconRunningMode(false);
   }
 
   onBackground(): void {
     hilog.info(DOMAIN, TAG, 'Ability onBackground');
+    this.syncReconRunningMode(true);
   }
 }

@@ -157,7 +157,20 @@ class VerifyMutationTests(unittest.TestCase):
             fh.write(text + extra)
         self._assert_code("WF003")
 
-    # ---- 12. workflow 引用不存在的脚本 ----
+    # ---- 12. SDK 版本钉死（只告警，不阻断） ----
+    def test_compile_sdk_pin_warns(self):
+        path = os.path.join(self.root, "build-profile.json5")
+        with open(path, encoding="utf-8") as fh:
+            text = fh.read()
+        self.assertIn('"compatibleSdkVersion"', text)
+        with open(path, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text.replace('"compatibleSdkVersion":"26.0.0",',
+                                 '"compatibleSdkVersion":"26.0.0","compileSdkVersion":"26.0.0",'))
+        code, out = run_verify(self.root)
+        self.assertEqual(code, 0, out[-1500:])  # 警告不影响退出码
+        self.assertIn("MAN014", out)
+
+    # ---- 13. workflow 引用不存在的脚本 ----
     def test_workflow_missing_script(self):
         wf = os.path.join(self.root, ".github/workflows/ci.yml")
         with open(wf, encoding="utf-8") as fh:

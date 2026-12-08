@@ -31,6 +31,15 @@ export class WorksStore {
         WorksStore.items = [];
       }
     } catch (e) {
+      // 索引损坏：先留档再清空，别让"作品全没了"变成无据可查
+      try {
+        const keep: string = `${WorksStore.rootDir}/index.corrupt.json`;
+        if (fileIo.accessSync(keep)) {
+          fileIo.unlinkSync(keep);
+        }
+        fileIo.renameSync(WorksStore.indexPath(), keep);
+      } catch (eKeep) {
+      }
       WorksStore.items = [];
     }
   }
@@ -93,12 +102,43 @@ export class WorksStore {
     return found ?? null;
   }
 
+  /** 作品目录实际磁盘占用：含查看时生成的裁剪模型、元数据与运镜视频 */
+  static diskUsageBytes(): number {
+    let total: number = 0;
+    for (const it of WorksStore.items) {
+      const dir: string = `${WorksStore.rootDir}/${it.id}`;
+      try {
+        for (const name of fileIo.listFileSync(dir)) {
+          total += fileIo.statSync(`${dir}/${name}`).size;
+        }
+      } catch (e) {
+        // 目录已被删掉，跳过
+      }
+    }
+    return total;
+  }
+
+  /**
+   * 原子写索引：先写同目录临时文件并落盘，再改名覆盖。
+   * 掉电/被杀最多丢这一次改动，不会留下半截 JSON 把整个作品库读废。
+   */
   private static persist(): void {
+    const target: string = WorksStore.indexPath();
+    const tmp: string = `${target}.tmp`;
     const file: fileIo.File = fileIo.openSync(
-      WorksStore.indexPath(),
+      tmp,
       fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC
     );
-    fileIo.writeSync(file.fd, JSON.stringify(WorksStore.items));
-    fileIo.closeSync(file);
+    try {
+      fileIo.writeSync(file.fd, JSON.stringify(WorksStore.items));
+      try {
+        fileIo.fsyncSync(file.fd);
+      } catch (eSync) {
+        // 某些实现不支持 fsync，退化为普通写
+      }
+    } finally {
+      fileIo.closeSync(file);
+    }
+    fileIo.renameSync(tmp, target);
   }
 }
