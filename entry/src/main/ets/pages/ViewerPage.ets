@@ -1,7 +1,8 @@
 import { router, promptAction } from '@kit.ArkUI';
+import { taskpool } from '@kit.ArkTS';
 import { common } from '@kit.AbilityKit';
 import { fileIo, picker } from '@kit.CoreFileKit';
-import { Scene, Camera, RenderingPipelineType, Quaternion } from '@kit.ArkGraphics3D';
+import { Scene, Camera, RenderingPipelineType, Quaternion, EnvironmentBackgroundType } from '@kit.ArkGraphics3D';
 import { spatialRender } from '@kit.SpatialReconKit';
 import { Palette, palette } from '../common/Theme';
 import { WorkItem } from '../model/WorkItem';
@@ -10,6 +11,220 @@ import { ReconService } from '../services/ReconService';
 
 interface ViewerParams {
   id: string;
+}
+
+/** PLY 二进制布局（解析头部得到） */
+interface PlyLayout {
+  count: number;
+  stride: number;
+  headerLen: number;
+  xOff: number;
+  yOff: number;
+  zOff: number;
+  opOff: number;
+}
+
+
+/**
+ * 主体聚焦重活（在 taskpool 线程执行，不冻界面）：
+ * 解析 PLY → 低透明度点先滤除 → 在存活点上算中心与 85% 分位半径 →
+ * 裁剪先写临时文件、校验大小后改名发布，最后才写元数据。
+ * schema 不合口径（非小端二进制、含 vertex 之外元素、坐标非 float32）一律回退原文件。
+ */
+@Concurrent
+async function prepareFocusConcurrent(modelFile: string): Promise<ModelFocus> {
+  const fallback: ModelFocus = { path: modelFile, cx: 0, cy: 0, cz: 0, radius: 0 };
+  const dir: string = modelFile.substring(0, modelFile.lastIndexOf('/'));
+  const cropPath: string = `${dir}/model_focus.ply`;
+  const tmpPath: string = `${dir}/model_focus.tmp`;
+  const metaPath: string = `${dir}/model_focus.json`;
+  const typeSize = (t: string): number => {
+    if (t === 'char' || t === 'uchar' || t === 'int8' || t === 'uint8') {
+      return 1;
+    }
+    if (t === 'short' || t === 'ushort' || t === 'int16' || t === 'uint16') {
+      return 2;
+    }
+    if (t === 'double' || t === 'float64') {
+      return 8;
+    }
+    return 4;
+  };
+  const srcStat = fileIo.statSync(modelFile);
+  const srcSize: number = srcStat.size;
+  const file = fileIo.openSync(modelFile, fileIo.OpenMode.READ_ONLY);
+  const buf: ArrayBuffer = new ArrayBuffer(srcSize);
+  fileIo.readSync(file.fd, buf);
+  fileIo.closeSync(file);
+  const bytes: Uint8Array = new Uint8Array(buf);
+  // 头部是 ASCII，扫到 end_header 为止
+  let headerEnd: number = -1;
+  const scanLimit: number = Math.min(bytes.length, 8192);
+  for (let i = 0; i + 10 < scanLimit; i++) {
+    if (bytes[i] === 101 && bytes[i + 1] === 110 && bytes[i + 2] === 100 && bytes[i + 3] === 95 &&
+      bytes[i + 4] === 104 && bytes[i + 5] === 101 && bytes[i + 6] === 97 && bytes[i + 7] === 100 &&
+      bytes[i + 8] === 101 && bytes[i + 9] === 114) {
+      headerEnd = i + 10;
+      if (headerEnd < bytes.length && bytes[headerEnd] === 13) {
+        headerEnd++;
+      }
+      if (headerEnd < bytes.length && bytes[headerEnd] === 10) {
+        headerEnd++;
+      }
+      break;
+    }
+  }
+  if (headerEnd < 0) {
+    return fallback;
+  }
+  let headerText: string = '';
+  for (let i = 0; i < headerEnd; i++) {
+    headerText += String.fromCharCode(bytes[i]);
+  }
+  if (!headerText.includes('binary_little_endian')) {
+    return fallback;
+  }
+  const layout: PlyLayout = { count: 0, stride: 0, headerLen: headerEnd, xOff: -1, yOff: -1, zOff: -1, opOff: -1 };
+  let inVertex: boolean = false;
+  let hasOtherElement: boolean = false;
+  let xyzFloat: boolean = true;
+  const lines: string[] = headerText.split('\n');
+  for (const rawLine of lines) {
+    const line: string = rawLine.trim();
+    if (line.startsWith('element ')) {
+      inVertex = line.startsWith('element vertex ');
+      if (inVertex) {
+        layout.count = parseInt(line.substring('element vertex '.length));
+      } else if (line.length > 'element '.length) {
+        hasOtherElement = true;
+      }
+    } else if (inVertex && line.startsWith('property ')) {
+      const parts: string[] = line.split(/\s+/);
+      if (parts.length >= 3 && parts[1] !== 'list') {
+        const t: string = parts[1];
+        const name: string = parts[2];
+        if (name === 'x') {
+          layout.xOff = layout.stride;
+          if (t !== 'float' && t !== 'float32') {
+            xyzFloat = false;
+          }
+        } else if (name === 'y') {
+          layout.yOff = layout.stride;
+          if (t !== 'float' && t !== 'float32') {
+            xyzFloat = false;
+          }
+        } else if (name === 'z') {
+          layout.zOff = layout.stride;
+          if (t !== 'float' && t !== 'float32') {
+            xyzFloat = false;
+          }
+        } else if (name === 'opacity') {
+          if (t === 'float' || t === 'float32') {
+            layout.opOff = layout.stride;
+          }
+        }
+        layout.stride += typeSize(t);
+      }
+    }
+  }
+  if (hasOtherElement || !xyzFloat || layout.count <= 0 || layout.stride <= 0 ||
+    layout.xOff < 0 || layout.yOff < 0 || layout.zOff < 0) {
+    return fallback;
+  }
+  const view: DataView = new DataView(buf);
+  const n: number = layout.count;
+  // 第一遍：先滤掉低透明度点，只留存活点的坐标与原始序号
+  const sx: number[] = [];
+  const sy: number[] = [];
+  const sz: number[] = [];
+  const sIdx: number[] = [];
+  for (let i = 0; i < n; i++) {
+    const base: number = layout.headerLen + i * layout.stride;
+    if (layout.opOff >= 0 && view.getFloat32(base + layout.opOff, true) < -3.0) {
+      continue;
+    }
+    sx.push(view.getFloat32(base + layout.xOff, true));
+    sy.push(view.getFloat32(base + layout.yOff, true));
+    sz.push(view.getFloat32(base + layout.zOff, true));
+    sIdx.push(i);
+  }
+  const m: number = sx.length;
+  if (m < 1000) {
+    return fallback;
+  }
+  // 中心取存活点坐标中位数（逐轴拷贝排序，峰值只多一份数组）
+  const medianOf = (arr: number[]): number => {
+    const sorted: number[] = [...arr].sort((a: number, b: number): number => a - b);
+    return sorted[Math.floor(sorted.length / 2)];
+  };
+  const cx: number = medianOf(sx);
+  const cy: number = medianOf(sy);
+  const cz: number = medianOf(sz);
+  // 半径在存活点上算，不被已滤掉的离群点撑大
+  const dists: number[] = new Array<number>(m);
+  for (let i = 0; i < m; i++) {
+    const dx: number = sx[i] - cx;
+    const dy: number = sy[i] - cy;
+    const dz: number = sz[i] - cz;
+    dists[i] = Math.sqrt(dx * dx + dy * dy + dz * dz);
+  }
+  const sortedDists: number[] = [...dists].sort((a: number, b: number): number => a - b);
+  const radius: number = sortedDists[Math.floor(sortedDists.length * 0.85)];
+  if (radius <= 0) {
+    return fallback;
+  }
+  let keepCount: number = 0;
+  for (let i = 0; i < m; i++) {
+    if (dists[i] <= radius) {
+      keepCount++;
+    }
+  }
+  if (keepCount < 1000) {
+    return fallback;
+  }
+  const newHeader: string = headerText.replace(/element vertex \d+/, `element vertex ${keepCount}`);
+  const outBuf: ArrayBuffer = new ArrayBuffer(newHeader.length + keepCount * layout.stride);
+  const out: Uint8Array = new Uint8Array(outBuf);
+  for (let i = 0; i < newHeader.length; i++) {
+    out[i] = newHeader.charCodeAt(i);
+  }
+  let dst: number = newHeader.length;
+  for (let i = 0; i < m; i++) {
+    if (dists[i] <= radius) {
+      const src: number = layout.headerLen + sIdx[i] * layout.stride;
+      for (let k = 0; k < layout.stride; k++) {
+        out[dst + k] = bytes[src + k];
+      }
+      dst += layout.stride;
+    }
+  }
+  // 先写临时文件、校验大小，再改名发布，最后才写元数据
+  const tmpFile = fileIo.openSync(tmpPath, fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC);
+  fileIo.writeSync(tmpFile.fd, outBuf);
+  fileIo.closeSync(tmpFile);
+  if (fileIo.statSync(tmpPath).size !== outBuf.byteLength) {
+    fileIo.unlinkSync(tmpPath);
+    return fallback;
+  }
+  if (fileIo.accessSync(cropPath)) {
+    fileIo.unlinkSync(cropPath);
+  }
+  fileIo.renameSync(tmpPath, cropPath);
+  const metaFile = fileIo.openSync(metaPath, fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC);
+  fileIo.writeSync(metaFile.fd, JSON.stringify({
+    cx: cx, cy: cy, cz: cz, radius: radius, srcSize: srcSize, srcMtime: srcStat.mtime, cropBytes: outBuf.byteLength
+  }));
+  fileIo.closeSync(metaFile);
+  console.info(`[Viewer] focus crop: kept ${keepCount}/${n}, radius=${radius.toFixed(3)}`);
+  return { path: cropPath, cx: cx, cy: cy, cz: cz, radius: radius };
+}
+/** 主体聚焦结果：裁剪后的文件 + 主体中心 + 包围半径 */
+interface ModelFocus {
+  path: string;
+  cx: number;
+  cy: number;
+  cz: number;
+  radius: number;
 }
 
 /**
@@ -85,6 +300,43 @@ struct ViewerPage {
     this.applyScale();
   }
 
+  /**
+   * 主体聚焦：先查缓存（校验源文件大小与修改时间、裁剪文件大小），
+   * 未命中把解析裁剪的重活交给 taskpool 线程，不冻界面。
+   * 任何异常都回退原文件、零偏移，绝不阻断查看。
+   */
+  private async prepareFocusedModel(work: WorkItem): Promise<ModelFocus> {
+    const fallback: ModelFocus = { path: work.modelFile, cx: 0, cy: 0, cz: 0, radius: 0 };
+    const dir: string = work.modelFile.substring(0, work.modelFile.lastIndexOf('/'));
+    const cropPath: string = `${dir}/model_focus.ply`;
+    const metaPath: string = `${dir}/model_focus.json`;
+    try {
+      const srcStat = fileIo.statSync(work.modelFile);
+      if (fileIo.accessSync(cropPath) && fileIo.accessSync(metaPath)) {
+        try {
+          const metaText: string = await fileIo.readText(metaPath);
+          const meta = JSON.parse(metaText) as Record<string, number>;
+          if (meta.radius > 0 && meta.srcSize === srcStat.size && meta.srcMtime === srcStat.mtime &&
+            fileIo.statSync(cropPath).size === meta.cropBytes) {
+            return { path: cropPath, cx: meta.cx, cy: meta.cy, cz: meta.cz, radius: meta.radius };
+          }
+        } catch (eCache) {
+          // 缓存元数据损坏：删掉坏缓存走重算，不让它一直挡路
+          try {
+            fileIo.unlinkSync(metaPath);
+            fileIo.unlinkSync(cropPath);
+          } catch (eDel) {
+          }
+        }
+      }
+      const focus = await taskpool.execute(prepareFocusConcurrent, work.modelFile) as ModelFocus;
+      return focus;
+    } catch (e) {
+      console.error(`[Viewer] focus prepare failed, fallback: ${JSON.stringify(e)}`);
+      return fallback;
+    }
+  }
+
   async aboutToAppear(): Promise<void> {
     const params = router.getParams() as ViewerParams | undefined;
     if (params === undefined || !params.id) {
@@ -106,6 +358,7 @@ struct ViewerPage {
         this.loadText = '模型文件为空';
         return;
       }
+      const focus: ModelFocus = await this.prepareFocusedModel(work);
       const renderContext = Scene.getDefaultRenderContext();
       if (renderContext === null) {
         this.loadText = '模型加载失败：渲染上下文不可用';
@@ -118,16 +371,36 @@ struct ViewerPage {
         return;
       }
       try {
-        this.gsNode = await spatialRender.GSPlugin.loadGSNode(scene, { uri: `file://${work.modelFile}`, offset: 0 }, scene.root);
+        // 场景背景设为无，露出页面深色底，主体更突出
+        scene.environment.backgroundType = EnvironmentBackgroundType.BACKGROUND_NONE;
+      } catch (e0) {
+        // 背景设置失败不影响加载
+      }
+      try {
+        this.gsNode = await spatialRender.GSPlugin.loadGSNode(scene, { uri: `file://${focus.path}`, offset: 0 }, scene.root);
       } catch (e1) {
         // file:// 形式不认时退回裸路径再试一次
         console.error(`[Viewer] loadGSNode file:// failed: ${JSON.stringify(e1)}`);
-        this.gsNode = await spatialRender.GSPlugin.loadGSNode(scene, { uri: work.modelFile, offset: 0 }, scene.root);
+        this.gsNode = await spatialRender.GSPlugin.loadGSNode(scene, { uri: focus.path, offset: 0 }, scene.root);
+      }
+      if (focus.radius > 0 && this.gsNode !== null) {
+        // 把主体中心移到坐标原点：旋转轴心和画面中心都对准主体
+        this.gsNode.position = { x: -focus.cx, y: -focus.cy, z: -focus.cz };
       }
       const camera: Camera = await scene.getResourceFactory().createCamera(
         { name: 'gsCam', path: '//gsCam' }, { renderingPipeline: RenderingPipelineType.FORWARD });
       camera.enabled = true;
-      camera.position = { x: 0, y: 0.2, z: 5 };
+      let camZ: number = 5;
+      if (focus.radius > 0 && camera.fov > 0) {
+        camZ = focus.radius / Math.tan(camera.fov * Math.PI / 360) * 1.15;
+        if (camZ < 0.8) {
+          camZ = 0.8;
+        }
+        if (camZ > 8) {
+          camZ = 8;
+        }
+      }
+      camera.position = { x: 0, y: 0, z: camZ };
       if (this.disappeared) {
         scene.destroy();
         return;
@@ -270,12 +543,12 @@ struct ViewerPage {
         if (this.loadText !== '') {
           Text(this.loadText)
             .fontSize(14)
-            .fontColor(this.pal().textSub)
+            .fontColor('#C7D2E4')
         }
       }
       .width('100%')
       .layoutWeight(1)
-      .backgroundColor(this.pal().surfaceAlt)
+      .backgroundColor('#0D1320')
       .borderRadius(24)
       .margin({ left: 12, right: 12 })
       .clip(true)
