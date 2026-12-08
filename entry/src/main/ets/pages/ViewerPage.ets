@@ -1,7 +1,7 @@
 import { router, promptAction } from '@kit.ArkUI';
 import { common } from '@kit.AbilityKit';
 import { fileIo, picker } from '@kit.CoreFileKit';
-import { Scene, Camera } from '@kit.ArkGraphics3D';
+import { Scene, Camera, RenderingPipelineType, Quaternion } from '@kit.ArkGraphics3D';
 import { spatialRender } from '@kit.SpatialReconKit';
 import { Palette, palette } from '../common/Theme';
 import { WorkItem } from '../model/WorkItem';
@@ -14,7 +14,7 @@ interface ViewerParams {
 
 /**
  * 查看器：ArkGraphics 3D 场景 + SpatialReconKit 的 GSPlugin 加载 PLY，
- * Component3D 呈现，手指旋转/缩放由组件内置手势处理。
+ * Component3D 呈现；旋转/缩放由页面手势驱动模型节点（单指拖转、双指捏合、双击复位）。
  * 动作：导出运镜视频（走重建会话另存 MP4，会话已被新采集替换时不可用）、
  * 导出模型文件（系统保存选择器）、删除作品。
  */
@@ -25,13 +25,64 @@ struct ViewerPage {
   @StorageLink('statusBarH') statusBarH: number = 38;
   @State work: WorkItem | null = null;
   @State scene: Scene | null = null;
+  @State sceneOpt: SceneOptions | null = null;
   @State loadText: string = '模型加载中';
   @State exporting: boolean = false;
   private workId: string = '';
   private disappeared: boolean = false;
+  private gsNode: spatialRender.GSNode | null = null;
+  private yawDeg: number = 0;
+  private pitchDeg: number = 0;
+  private startYaw: number = 0;
+  private startPitch: number = 0;
+  private nodeScale: number = 1;
+  private startScale: number = 1;
 
   private pal(): Palette {
     return palette(this.sysDark);
+  }
+
+  /** 轴角转四元数 */
+  private axisQuat(ax: number, ay: number, az: number, deg: number): Quaternion {
+    const half: number = deg * Math.PI / 360;
+    const s: number = Math.sin(half);
+    return { x: ax * s, y: ay * s, z: az * s, w: Math.cos(half) };
+  }
+
+  /** 四元数乘法 a*b */
+  private quatMul(a: Quaternion, b: Quaternion): Quaternion {
+    return {
+      x: a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+      y: a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+      z: a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+      w: a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z
+    };
+  }
+
+  /** 把累计的偏航/俯仰角写回模型节点 */
+  private applyRotation(): void {
+    if (this.gsNode === null) {
+      return;
+    }
+    const qy = this.axisQuat(0, 1, 0, this.yawDeg);
+    const qx = this.axisQuat(1, 0, 0, this.pitchDeg);
+    const q = this.quatMul(qy, qx);
+    this.gsNode.rotation = { x: q.x, y: q.y, z: q.z, w: q.w };
+  }
+
+  private applyScale(): void {
+    if (this.gsNode === null) {
+      return;
+    }
+    this.gsNode.scale = { x: this.nodeScale, y: this.nodeScale, z: this.nodeScale };
+  }
+
+  private resetView(): void {
+    this.yawDeg = 0;
+    this.pitchDeg = 0;
+    this.nodeScale = 1;
+    this.applyRotation();
+    this.applyScale();
   }
 
   async aboutToAppear(): Promise<void> {
@@ -48,32 +99,51 @@ struct ViewerPage {
       return;
     }
     try {
+      // 文件先验：空文件/半截文件喂给 GS 插件会直接崩，先挡下来
+      const stat = fileIo.statSync(work.modelFile);
+      console.info(`[Viewer] model file size=${stat.size} path=${work.modelFile}`);
+      if (stat.size <= 0) {
+        this.loadText = '模型文件为空';
+        return;
+      }
+      const renderContext = Scene.getDefaultRenderContext();
+      if (renderContext === null) {
+        this.loadText = '模型加载失败：渲染上下文不可用';
+        return;
+      }
+      await renderContext.loadPlugin(spatialRender.GSPlugin.PLUGIN_ID);
       const scene: Scene = await Scene.load();
       if (this.disappeared) {
         scene.destroy();
         return;
       }
-      const renderContext = Scene.getDefaultRenderContext();
-      if (renderContext !== null) {
-        await renderContext.loadPlugin(spatialRender.GSPlugin.PLUGIN_ID);
+      try {
+        this.gsNode = await spatialRender.GSPlugin.loadGSNode(scene, { uri: `file://${work.modelFile}`, offset: 0 }, scene.root);
+      } catch (e1) {
+        // file:// 形式不认时退回裸路径再试一次
+        console.error(`[Viewer] loadGSNode file:// failed: ${JSON.stringify(e1)}`);
+        this.gsNode = await spatialRender.GSPlugin.loadGSNode(scene, { uri: work.modelFile, offset: 0 }, scene.root);
       }
-      await spatialRender.GSPlugin.loadGSNode(scene, { uri: `file://${work.modelFile}` });
-      const camera: Camera = await scene.getResourceFactory().createCamera({ name: 'mainCamera' });
-      camera.position = { x: 0, y: 0.2, z: 2.2 };
+      const camera: Camera = await scene.getResourceFactory().createCamera(
+        { name: 'gsCam', path: '//gsCam' }, { renderingPipeline: RenderingPipelineType.FORWARD });
       camera.enabled = true;
+      camera.position = { x: 0, y: 0.2, z: 5 };
       if (this.disappeared) {
         scene.destroy();
         return;
       }
       this.scene = scene;
+      this.sceneOpt = { scene: scene, modelType: ModelType.SURFACE } as SceneOptions;
       this.loadText = '';
     } catch (e) {
+      console.error(`[Viewer] load failed: ${JSON.stringify(e)}`);
       this.loadText = '模型加载失败';
     }
   }
 
   aboutToDisappear(): void {
     this.disappeared = true;
+    this.sceneOpt = null;
     if (this.scene !== null) {
       this.scene.destroy();
       this.scene = null;
@@ -179,7 +249,7 @@ struct ViewerPage {
             .fontSize(16)
             .fontWeight(FontWeight.Medium)
             .fontColor(this.pal().text)
-          Text('单指旋转 · 双指缩放')
+          Text('单指旋转 · 双指缩放 · 双击复位')
             .fontSize(11)
             .fontColor(this.pal().textSub)
         }
@@ -192,8 +262,8 @@ struct ViewerPage {
       .padding({ left: 16, right: 16, top: this.statusBarH + 8, bottom: 8 })
 
       Stack() {
-        if (this.scene !== null) {
-          Component3D({ scene: this.scene })
+        if (this.sceneOpt !== null) {
+          Component3D(this.sceneOpt)
             .width('100%')
             .height('100%')
         }
@@ -209,6 +279,46 @@ struct ViewerPage {
       .borderRadius(24)
       .margin({ left: 12, right: 12 })
       .clip(true)
+      .gesture(
+        GestureGroup(GestureMode.Parallel,
+          PanGesture({ fingers: 1, direction: PanDirection.All })
+            .onActionStart((): void => {
+              this.startYaw = this.yawDeg;
+              this.startPitch = this.pitchDeg;
+            })
+            .onActionUpdate((event: GestureEvent): void => {
+              this.yawDeg = this.startYaw + event.offsetX * 0.25;
+              let p: number = this.startPitch + event.offsetY * 0.25;
+              if (p > 85) {
+                p = 85;
+              }
+              if (p < -85) {
+                p = -85;
+              }
+              this.pitchDeg = p;
+              this.applyRotation();
+            }),
+          PinchGesture({ fingers: 2 })
+            .onActionStart((): void => {
+              this.startScale = this.nodeScale;
+            })
+            .onActionUpdate((event: GestureEvent): void => {
+              let s: number = this.startScale * event.scale;
+              if (s > 5) {
+                s = 5;
+              }
+              if (s < 0.2) {
+                s = 0.2;
+              }
+              this.nodeScale = s;
+              this.applyScale();
+            }),
+          TapGesture({ count: 2, fingers: 1 })
+            .onAction((): void => {
+              this.resetView();
+            })
+        )
+      )
 
       Row({ space: 10 }) {
         Button(this.exporting ? '导出中' : (this.work?.videoFile ? '视频已导出' : '运镜视频'))
@@ -217,7 +327,6 @@ struct ViewerPage {
           .fontSize(14)
           .backgroundColor(this.pal().surfaceAlt)
           .fontColor(this.pal().text)
-          .borderRadius(14)
           .enabled(!this.exporting)
           .onClick((): void => {
             this.exportVideo();
@@ -228,7 +337,6 @@ struct ViewerPage {
           .fontSize(14)
           .backgroundColor(this.pal().surfaceAlt)
           .fontColor(this.pal().text)
-          .borderRadius(14)
           .onClick((): void => {
             this.exportModel();
           })
@@ -238,7 +346,6 @@ struct ViewerPage {
           .fontSize(14)
           .backgroundColor(this.pal().surfaceAlt)
           .fontColor(this.pal().danger)
-          .borderRadius(14)
           .onClick((): void => {
             this.deleteWork();
           })
