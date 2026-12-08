@@ -33,10 +33,8 @@ export struct MineView {
     this.supported = ReconService.isSupported();
     const items = WorksStore.list();
     this.workCount = items.length;
-    let bytes: number = 0;
-    items.forEach((it) => {
-      bytes += it.sizeBytes;
-    });
+    // 按目录实际占用统计：裁剪模型(model_focus.ply)与运镜视频也算进去
+    const bytes: number = WorksStore.diskUsageBytes();
     this.totalSize = `${(bytes / 1024 / 1024).toFixed(1)} MB`;
   }
 

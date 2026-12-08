@@ -602,6 +602,15 @@ def check_manifest(ctx: Ctx) -> None:
             ctx.err("MAN012", f"未知 ABI '{abi}'", ep_rel, 1)
             problems += 1
 
+    # SDK 版本锁定：compileSdkVersion 一钉，换个 DevEco 就 00303313 编不过
+    for product in bp.get("app", {}).get("products", []):
+        if isinstance(product, dict) and "compileSdkVersion" in product:
+            ctx.warn("MAN014",
+                     f"产品 {product.get('name')} 钉了 compileSdkVersion={product.get('compileSdkVersion')}；"
+                     f"DevEco 版本一变就会报 00303313（官方模板已不再设置该字段）",
+                     bp_rel, 1, "删掉 compileSdkVersion，改用 IDE 内置 SDK")
+            problems += 0
+
     # 设备类型非空
     if not module.get("deviceTypes"):
         ctx.err("MAN013", "module.json5 缺少 deviceTypes", mod_rel, 1)

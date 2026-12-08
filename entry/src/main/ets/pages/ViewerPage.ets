@@ -13,6 +13,7 @@ interface ViewerParams {
   id: string;
 }
 
+
 /** PLY 二进制布局（解析头部得到） */
 interface PlyLayout {
   count: number;
@@ -33,6 +34,9 @@ interface PlyLayout {
  */
 @Concurrent
 async function prepareFocusConcurrent(modelFile: string): Promise<ModelFocus> {
+  // 超过这个体积就不做主体聚焦：整份读进内存对小内存机不友好，宁可退回原模型
+  // （@Concurrent 函数只允许用 import 与局部变量，常量必须定义在函数体内）
+  const maxFocusBytes: number = 64 * 1024 * 1024;
   const fallback: ModelFocus = { path: modelFile, cx: 0, cy: 0, cz: 0, radius: 0 };
   const dir: string = modelFile.substring(0, modelFile.lastIndexOf('/'));
   const cropPath: string = `${dir}/model_focus.ply`;
@@ -52,10 +56,28 @@ async function prepareFocusConcurrent(modelFile: string): Promise<ModelFocus> {
   };
   const srcStat = fileIo.statSync(modelFile);
   const srcSize: number = srcStat.size;
+  if (srcSize <= 0 || srcSize > maxFocusBytes) {
+    console.info(`[Viewer] skip focus crop: size=${srcSize}`);
+    return fallback;
+  }
   const file = fileIo.openSync(modelFile, fileIo.OpenMode.READ_ONLY);
   const buf: ArrayBuffer = new ArrayBuffer(srcSize);
-  fileIo.readSync(file.fd, buf);
-  fileIo.closeSync(file);
+  let readTotal: number = 0;
+  try {
+    // readSync 不保证一次读满，循环补齐并校验总量
+    while (readTotal < srcSize) {
+      const n: number = fileIo.readSync(file.fd, buf, { offset: readTotal, length: srcSize - readTotal });
+      if (n <= 0) {
+        break;
+      }
+      readTotal += n;
+    }
+  } finally {
+    fileIo.closeSync(file);
+  }
+  if (readTotal !== srcSize) {
+    return fallback;
+  }
   const bytes: Uint8Array = new Uint8Array(buf);
   // 头部是 ASCII，扫到 end_header 为止
   let headerEnd: number = -1;
@@ -133,43 +155,59 @@ async function prepareFocusConcurrent(modelFile: string): Promise<ModelFocus> {
   }
   const view: DataView = new DataView(buf);
   const n: number = layout.count;
-  // 第一遍：先滤掉低透明度点，只留存活点的坐标与原始序号
-  const sx: number[] = [];
-  const sy: number[] = [];
-  const sz: number[] = [];
-  const sIdx: number[] = [];
+  // 第一遍只数存活点：为被滤掉的低透明度点不付内存
+  let m: number = 0;
+  for (let i = 0; i < n; i++) {
+    const base: number = layout.headerLen + i * layout.stride;
+    if (base + layout.stride > bytes.length) {
+      return fallback; // 文件短于头部声明，别越界读
+    }
+    if (layout.opOff >= 0 && view.getFloat32(base + layout.opOff, true) < -3.0) {
+      continue;
+    }
+    m++;
+  }
+  if (m < 1000) {
+    return fallback;
+  }
+  // 第二遍存坐标与原始序号：每点 4 字节，比 number[] 省一个量级
+  const sx: Float32Array = new Float32Array(m);
+  const sy: Float32Array = new Float32Array(m);
+  const sz: Float32Array = new Float32Array(m);
+  const sIdx: Uint32Array = new Uint32Array(m);
+  let w: number = 0;
   for (let i = 0; i < n; i++) {
     const base: number = layout.headerLen + i * layout.stride;
     if (layout.opOff >= 0 && view.getFloat32(base + layout.opOff, true) < -3.0) {
       continue;
     }
-    sx.push(view.getFloat32(base + layout.xOff, true));
-    sy.push(view.getFloat32(base + layout.yOff, true));
-    sz.push(view.getFloat32(base + layout.zOff, true));
-    sIdx.push(i);
+    sx[w] = view.getFloat32(base + layout.xOff, true);
+    sy[w] = view.getFloat32(base + layout.yOff, true);
+    sz[w] = view.getFloat32(base + layout.zOff, true);
+    sIdx[w] = i;
+    w++;
   }
-  const m: number = sx.length;
-  if (m < 1000) {
-    return fallback;
-  }
-  // 中心取存活点坐标中位数（逐轴拷贝排序，峰值只多一份数组）
-  const medianOf = (arr: number[]): number => {
-    const sorted: number[] = [...arr].sort((a: number, b: number): number => a - b);
-    return sorted[Math.floor(sorted.length / 2)];
+  // 中位数与分位半径：同一块 scratch 反复复用，峰值只多 4 字节/点，不做整份拷贝
+  const scratch: Float32Array = new Float32Array(m);
+  const medianOf = (src: Float32Array): number => {
+    scratch.set(src);
+    scratch.sort();
+    return scratch[Math.floor(m / 2)];
   };
   const cx: number = medianOf(sx);
   const cy: number = medianOf(sy);
   const cz: number = medianOf(sz);
   // 半径在存活点上算，不被已滤掉的离群点撑大
-  const dists: number[] = new Array<number>(m);
+  const dists: Float32Array = new Float32Array(m);
   for (let i = 0; i < m; i++) {
     const dx: number = sx[i] - cx;
     const dy: number = sy[i] - cy;
     const dz: number = sz[i] - cz;
     dists[i] = Math.sqrt(dx * dx + dy * dy + dz * dz);
   }
-  const sortedDists: number[] = [...dists].sort((a: number, b: number): number => a - b);
-  const radius: number = sortedDists[Math.floor(sortedDists.length * 0.85)];
+  scratch.set(dists);
+  scratch.sort();
+  const radius: number = scratch[Math.floor(m * 0.85)];
   if (radius <= 0) {
     return fallback;
   }
