@@ -17,3 +17,37 @@
 4. 审查通过后合并到 main，Issue 自动关闭
 
 本地构建用 DevEco Studio / 命令行工具链打开本目录即可；oh_modules 与 build 产物不入库。
+
+> hvigor 不接受含非 ASCII 字符的项目路径。若仓库所在的磁盘目录带中文（例如
+> `...\软件\...`），命令行构建会报 `Invalid project path`；请复制到纯 ASCII 路径再构建。
+
+## 持续集成（PR 检查）
+
+`.github/workflows/ci.yml` 分两个 job：
+
+- **工程契约校验**（`ubuntu-latest`，托管 runner，秒级）：跑 `tools/ci/verify.py`，
+  做 10 组不依赖鸿蒙 SDK 的静态检查——
+  资源引用断链、页面注册与路由目标、原生桥三方契约
+  （`napi_init.cpp` 导出 ↔ `Index.d.ts` ↔ ArkTS 调用 ↔ CMake 链接）、
+  清单一致性（bundleName / 版本号 / 权限 / 后台模式 / ABI）、
+  AppStorage 键是否声明、相对 import 可解析、行尾编码、密钥与构建产物误入库、
+  workflow 脚本引用。失败会在 PR 上以行内注解标出文件与行号，并写入 Job Summary。
+  `tools/ci/test_verify.py` 用 13 个变异用例保证校验器本身不会「永远绿」。
+- **真机构建**（自托管，默认跳过）：真实 `hvigorw assembleHap` 需要 DevEco Studio
+  与鸿蒙 SDK，GitHub 托管 runner 不具备，因此只在自建 runner 上跑。启用方法：
+  1. 在装有 DevEco 的 Windows 机器上注册 self-hosted runner，打 `harmonyos`、`windows`
+     标签，并保证 `hvigorw` 在 PATH；
+  2. 仓库 Settings → Secrets and variables → Actions → Variables 新增
+     `HOS_SELFHOSTED = true`。
+  未设置该变量时该 job 显示为 skipped，不阻塞 PR（且只对同仓库分支生效，防止 fork PR
+  在自托管机器上执行任意代码）。
+
+本地自检：
+
+```bash
+python3 tools/ci/verify.py          # 只跑契约校验
+python3 tools/ci/test_verify.py     # 校验器自测
+```
+
+仓库统一 LF 行尾（见 `.gitattributes`），Windows 下也请保持 LF，否则会出现整文件假 diff。
+
