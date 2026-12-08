@@ -11,7 +11,7 @@
 
 ![分支与合并全景](https://graph.mindnext.cn/graph/mindnext-ai/spatial-recon.svg)
 
-> 图由自托管的 git-graph-service 按仓库最新提交实时生成，合并新 PR 后自动更新。
+> 图由自托管的 git-graph-service 按仓库最新提交实时生成；GitHub 图片代理有约 5 分钟缓存，合并新 PR 后稍候即自动更新。
 
 ## 开发流程
 
